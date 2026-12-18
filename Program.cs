@@ -10,7 +10,7 @@ var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
 
 const string cadenaConexion =
-    @"Server=(localdb)\test;Database=test;Trusted_Connection=True;TrustServerCertificate=True";
+    @"Server=(localdb)\MSSQLLocalDB;Database=Tienda;Trusted_Connection=True;TrustServerCertificate=True";
 
 [Description("Busca clientes por nombre. Devuelve el clienteId, necesario para las demás herramientas.")]
 async Task<string> BuscarCliente([Description("Nombre o parte del nombre")] string nombre)
@@ -60,6 +60,37 @@ async Task<string> CalcularDeuda([Description("Id del cliente")] int clienteId)
     }
 }
 
+[Description("Solicita cancelar un pedido del usuario actual. NO cancela nada: crea una solicitud que el usuario debe confirmar con un botón. Úsala cuando el usuario pida cancelar un pedido.")]
+async Task<string> SolicitarCancelacion([Description("Número del pedido a cancelar")] int numeroPedido)
+{
+    if (Contexto.ClienteId.Value is not int clienteId) return "No hay un usuario identificado.";
+
+    using var con = new SqlConnection(cadenaConexion);
+    var pedido = await con.QuerySingleOrDefaultAsync<Pedido>(
+        "SELECT Numero, ClienteId, Estado, Total FROM Pedidos WHERE Numero = @numeroPedido AND ClienteId = @clienteId",
+        new { numeroPedido, clienteId });
+
+    if (pedido is null)
+    {
+        await Auditar(con, null, clienteId, "CancelarPedido", $"Pedido {numeroPedido} no encontrado en su cuenta", "Rechazada");
+        return $"No encuentro el pedido {numeroPedido} en tu cuenta.";
+    }
+
+    var motivo = pedido.MotivoNoCancelable();
+    if (motivo is not null)
+    {
+        await Auditar(con, null, clienteId, "CancelarPedido", $"Pedido {numeroPedido}: {motivo}", "Rechazada");
+        return motivo;
+    }
+
+    await con.ExecuteAsync(
+        @"INSERT INTO AccionesPendientes (Tipo, NumeroPedido, ClienteId, ExpiraEn)
+          VALUES ('CancelarPedido', @numeroPedido, @clienteId, DATEADD(MINUTE, 5, SYSUTCDATETIME()))",
+        new { numeroPedido, clienteId });
+
+    return $"Solicitud creada para el pedido {numeroPedido} (total {pedido.Total}). Pregunta al usuario si confirma y dile que use el botón Confirmar. NO digas que el pedido fue cancelado: todavía no lo está.";
+}
+
 var modelo = new OllamaApiClient(new Uri("http://localhost:11434"), "qwen3:4b");
 
 AIAgent agente = new ChatClientAgent(modelo,
@@ -73,23 +104,40 @@ AIAgent agente = new ChatClientAgent(modelo,
     [
         AIFunctionFactory.Create(BuscarCliente),
         AIFunctionFactory.Create(ListarPedidosDeCliente),
-        AIFunctionFactory.Create(CalcularDeuda)
+        AIFunctionFactory.Create(CalcularDeuda),
+        AIFunctionFactory.Create(SolicitarCancelacion)
     ]);
 
 var sesiones = new ConcurrentDictionary<string, AgentSession>();
 
-app.MapPost("/chat", async (Pregunta p) =>
+app.MapPost("/chat", async (Pregunta p, HttpRequest req) =>
 {
-    var id = p.ConversacionId ?? Guid.NewGuid().ToString();
 
-    if (!sesiones.TryGetValue(id, out var sesion))
+
+    if (!int.TryParse(req.Headers["X-Cliente-Id"], out var clienteId))
+        return Results.Unauthorized();
+
+    Contexto.ClienteId.Value = clienteId;
+
+    var conversacionId = p.ConversacionId ?? Guid.NewGuid().ToString();
+    var claveSesion = $"{clienteId}:{conversacionId}";
+
+    if (!sesiones.TryGetValue(claveSesion, out var sesion))
     {
         sesion = await agente.CreateSessionAsync();
-        sesiones[id] = sesion;
+        sesiones[claveSesion] = sesion;
     }
 
+    var inicio = DateTime.UtcNow;
     var respuesta = await agente.RunAsync(p.Mensaje, sesion);
-    return Results.Ok(new { conversacionId = id, respuesta = respuesta.Text });
+
+    using var con = new SqlConnection(cadenaConexion);
+    var accion = await con.QueryFirstOrDefaultAsync<AccionPendienteDto>(
+        @"SELECT TOP 1 Id, NumeroPedido FROM AccionesPendientes
+      WHERE ClienteId = @clienteId AND Estado = 'Pendiente' AND CreadaEn >= @inicio
+      ORDER BY CreadaEn DESC",
+        new { clienteId, inicio });
+    return Results.Ok(new { conversacionId, respuesta = respuesta.Text, accion });
 });
 
 app.MapGet("/salud", async () =>
@@ -106,8 +154,91 @@ app.MapGet("/salud", async () =>
     }
 });
 
+app.MapGet("/prueba/cancelable/{numero:int}", async (int numero) =>
+{
+    using var con = new SqlConnection(cadenaConexion);
+    var p = await con.QuerySingleOrDefaultAsync<Pedido>(
+        "SELECT Numero, ClienteId, Estado, Total FROM Pedidos WHERE Numero = @numero",
+        new { numero });
+
+    if (p is null) return Results.NotFound();
+    return Results.Ok(new { p.Numero, p.ClienteId, p.Estado, motivo = p.MotivoNoCancelable() });
+});
+
+
+app.MapPost("/acciones/{id:guid}/confirmar", async (Guid id, HttpRequest req) =>
+{
+    if (!int.TryParse(req.Headers["X-Cliente-Id"], out var clienteId))
+        return Results.Unauthorized();
+
+    using var con = new SqlConnection(cadenaConexion);
+    await con.OpenAsync();
+    using var tx = con.BeginTransaction();
+
+    // Reclamar la acción de forma atómica: del mismo cliente, pendiente y vigente
+    var numero = await con.QuerySingleOrDefaultAsync<int?>(
+        @"UPDATE AccionesPendientes SET Estado = 'Confirmada'
+          OUTPUT inserted.NumeroPedido
+          WHERE Id = @id AND ClienteId = @clienteId AND Estado = 'Pendiente' AND ExpiraEn > SYSUTCDATETIME()",
+        new { id, clienteId }, tx);
+
+    if (numero is null)
+    {
+        await Auditar(con, tx, clienteId, "CancelarPedido", $"Acción {id} inexistente, ajena, usada o vencida", "Rechazada");
+        tx.Commit();
+        return Results.NotFound("La solicitud no existe, ya se usó o venció.");
+    }
+
+    var pedido = await con.QuerySingleAsync<Pedido>(
+        "SELECT Numero, ClienteId, Estado, Total FROM Pedidos WHERE Numero = @numero AND ClienteId = @clienteId",
+        new { numero, clienteId }, tx);
+
+    // La regla se vuelve a validar: el estado pudo cambiar desde la solicitud
+    var motivo = pedido.MotivoNoCancelable();
+    if (motivo is not null)
+    {
+        await con.ExecuteAsync("UPDATE AccionesPendientes SET Estado = 'Rechazada' WHERE Id = @id", new { id }, tx);
+        await Auditar(con, tx, clienteId, "CancelarPedido", $"Pedido {numero}: {motivo}", "Rechazada");
+        tx.Commit();
+        return Results.Conflict(motivo);
+    }
+
+    await con.ExecuteAsync("UPDATE Pedidos SET Estado = 'Cancelado' WHERE Numero = @numero", new { numero }, tx);
+    await Auditar(con, tx, clienteId, "CancelarPedido", $"Pedido {numero} cancelado", "Ejecutada");
+    tx.Commit();
+    return Results.Ok(new { mensaje = $"Pedido {numero} cancelado." });
+});
+
 app.Run();
+
+static Task Auditar(SqlConnection con, SqlTransaction? tx, int clienteId, string accion, string detalle, string resultado) =>
+    con.ExecuteAsync(
+        "INSERT INTO Auditoria (ClienteId, Accion, Detalle, Resultado) VALUES (@clienteId, @accion, @detalle, @resultado)",
+        new { clienteId, accion, detalle, resultado }, tx);
 
 record Pregunta(string Mensaje, string? ConversacionId);
 class Cliente { public int Id { get; set; } public string Nombre { get; set; } = ""; }
-class Pedido { public int Numero { get; set; } public string Estado { get; set; } = ""; public decimal Total { get; set; } }
+class AccionPendienteDto { public Guid Id { get; set; } public int NumeroPedido { get; set; } }
+class Pedido
+{
+    public int Numero { get; set; }
+    public string Estado { get; set; } = "";
+    public decimal Total { get; set; }
+
+    // ... tus propiedades actuales (Numero, Estado, Total, FechaPedido, FechaEntrega)
+    public int ClienteId { get; set; }
+
+    // null = se puede cancelar; si no, devuelve el motivo
+    public string? MotivoNoCancelable() =>
+        Estado == "Pendiente de pago"
+            ? null
+            : $"El pedido está '{Estado}' y solo se cancelan los 'Pendiente de pago'.";
+}
+
+static class Contexto
+{
+    public static readonly AsyncLocal<int?> ClienteId = new();
+}
+
+
+
